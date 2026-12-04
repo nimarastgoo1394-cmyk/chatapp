@@ -2,7 +2,7 @@ import eventlet
 eventlet.monkey_patch()
 
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify
 from flask_login import LoginManager, login_user, login_required, logout_user, current_user
 from flask_socketio import SocketIO, emit, join_room
@@ -25,6 +25,9 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
+
+# Global dictionary for Rate Limiting (26)
+last_message_time = {}
 
 @login_manager.user_loader
 def load_user(user_id):
@@ -49,7 +52,6 @@ def register():
             flash('Username taken', 'error')
             return redirect(url_for('register'))
 
-        # First user becomes admin
         is_first = User.query.count() == 0
         user = User(
             email=email,
@@ -93,7 +95,14 @@ def logout():
 def chat():
     friends = _get_friends()
     pending = _get_pending_requests()
-    return render_template('chat.html', friends=friends, pending=pending, user=current_user)
+    
+    # (10) Online Status: A user is online if last_seen is within 2 minutes
+    online_friends = []
+    for f in friends:
+        if f.last_seen and (datetime.utcnow() - f.last_seen).total_seconds() < 120:
+            online_friends.append(f.id)
+
+    return render_template('chat.html', friends=friends, pending=pending, user=current_user, online_friends=online_friends)
 
 @app.route('/api/messages/<int:friend_id>')
 @login_required
@@ -102,16 +111,21 @@ def get_messages(friend_id):
         ((Message.sender_id == current_user.id) & (Message.receiver_id == friend_id)) |
         ((Message.sender_id == friend_id) & (Message.receiver_id == current_user.id))
     ).order_by(Message.timestamp.asc()).limit(200).all()
+    
     # Mark incoming as read
-    Message.query.filter_by(sender_id=friend_id, receiver_id=current_user.id, is_read=False)\
-        .update({'is_read': True})
+    Message.query.filter_by(sender_id=friend_id, receiver_id=current_user.id, is_read=False).update({'is_read': True})
     db.session.commit()
+    
+    # (4) Notify the other person that their messages were read
+    socketio.emit('messages_read', {'reader_id': current_user.id}, room=f'user_{friend_id}')
+
     return jsonify([{
         'id': m.id,
         'sender_id': m.sender_id,
         'content': m.content,
         'timestamp': m.timestamp.strftime('%H:%M'),
-        'mine': m.sender_id == current_user.id
+        'mine': m.sender_id == current_user.id,
+        'is_read': m.is_read
     } for m in msgs])
 
 # ---------- Friends ----------
@@ -129,7 +143,13 @@ def friend_request():
         ((Friendship.requester_id == current_user.id) & (Friendship.addressee_id == target.id)) |
         ((Friendship.requester_id == target.id) & (Friendship.addressee_id == current_user.id))
     ).first()
+    
     if existing:
+        # Auto-accept if they already sent you a request
+        if existing.addressee_id == current_user.id and existing.status == 'pending':
+            existing.status = 'accepted'
+            db.session.commit()
+            return jsonify({'ok': True})
         return jsonify({'error': 'Request already exists'}), 400
 
     fr = Friendship(requester_id=current_user.id, addressee_id=target.id)
@@ -141,7 +161,7 @@ def friend_request():
 @login_required
 def friend_respond():
     req_id = request.json.get('id')
-    action = request.json.get('action')  # accept / reject
+    action = request.json.get('action')
     fr = Friendship.query.get(req_id)
     if not fr or fr.addressee_id != current_user.id:
         return jsonify({'error': 'Invalid request'}), 400
@@ -205,15 +225,53 @@ def admin_action(uid, action):
     return jsonify({'ok': True})
 
 # ---------- SocketIO ----------
+@socketio.on('connect')
+def on_connect():
+    if current_user.is_authenticated:
+        join_room(f'user_{current_user.id}')
+        current_user.last_seen = datetime.utcnow()
+        db.session.commit()
+        # (10) Notify friends that user is online
+        socketio.emit('user_status', {'user_id': current_user.id, 'status': 'online'}, broadcast=True)
+
+@socketio.on('disconnect')
+def on_disconnect():
+    if current_user.is_authenticated:
+        current_user.last_seen = datetime.utcnow() - timedelta(minutes=5)
+        db.session.commit()
+        # (10) Notify friends that user went offline
+        socketio.emit('user_status', {'user_id': current_user.id, 'status': 'offline'}, broadcast=True)
+
+# (3) Typing Indicators
+@socketio.on('typing')
+def handle_typing(data):
+    if current_user.is_authenticated:
+        receiver_id = data.get('receiver_id')
+        emit('user_typing', {'sender_id': current_user.id}, room=f'user_{receiver_id}')
+
+@socketio.on('stop_typing')
+def handle_stop_typing(data):
+    if current_user.is_authenticated:
+        receiver_id = data.get('receiver_id')
+        emit('user_stop_typing', {'sender_id': current_user.id}, room=f'user_{receiver_id}')
+
 @socketio.on('send_message')
 def handle_send(data):
     if not current_user.is_authenticated:
         return
     receiver_id = data.get('receiver_id')
     content = (data.get('content') or '').strip()
+    
     if not content or not receiver_id:
         return
-    # Confirm they're friends
+        
+    # (26) Rate Limiting: Max 1 message per second per user
+    now = datetime.utcnow()
+    if current_user.id in last_message_time:
+        if (now - last_message_time[current_user.id]).total_seconds() < 1:
+            return # Drop message silently to prevent spam
+    last_message_time[current_user.id] = now
+
     friends = _get_friends()
     if not any(f.id == receiver_id for f in friends):
         return
@@ -228,17 +286,36 @@ def handle_send(data):
         'receiver_id': receiver_id,
         'content': content,
         'timestamp': msg.timestamp.strftime('%H:%M'),
-        'sender_username': current_user.username
+        'is_read': False
     }
     emit('new_message', payload, room=f'user_{receiver_id}')
     emit('new_message', payload, room=f'user_{current_user.id}')
 
-@socketio.on('connect')
-def on_connect():
-    if current_user.is_authenticated:
-        join_room(f'user_{current_user.id}')
-        current_user.last_seen = datetime.utcnow()
+# (8) Delete Message & (15) Edit Message
+@socketio.on('update_message')
+def handle_update_message(data):
+    if not current_user.is_authenticated:
+        return
+    msg_id = data.get('id')
+    action = data.get('action') # 'edit' or 'delete'
+    
+    msg = Message.query.get(msg_id)
+    if not msg or msg.sender_id != current_user.id:
+        return
+        
+    if action == 'delete':
+        db.session.delete(msg)
         db.session.commit()
+        emit('message_deleted', {'id': msg_id}, room=f'user_{msg.receiver_id}')
+        emit('message_deleted', {'id': msg_id}, room=f'user_{current_user.id}')
+    elif action == 'edit':
+        new_content = data.get('content')
+        if new_content:
+            msg.content = new_content
+            db.session.commit()
+            payload = {'id': msg_id, 'content': new_content}
+            emit('message_edited', payload, room=f'user_{msg.receiver_id}')
+            emit('message_edited', payload, room=f'user_{current_user.id}')
 
 # ---------- Init ----------
 with app.app_context():
