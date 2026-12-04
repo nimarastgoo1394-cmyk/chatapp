@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html><head><title>Admin</title><link rel="stylesheet" href="/static/style.css"></head>
+<body class="admin-body">
+<div class="admin-container">
+  <header>
+    <h1>Admin Dashboard</h1>
+    <a href="/chat">← Back to chat</a>
+  </header>
+  <div class="stats">
+    <div class="stat"><h3>{{ stats.users }}</h3><p>Users</p></div>
+    <div class="stat"><h3>{{ stats.messages }}</h3><p>Messages</p></div>
+    <div class="stat"><h3>{{ stats.friendships }}</h3><p>Friendships</p></div>
+    <div class="stat"><h3>{{ stats.pending }}</h3><p>Pending</p></div>
+  </div>
+  <table>
+    <tr><th>ID</th><th>Email</th><th>Username</th><th>Admin</th><th>Banned</th><th>Actions</th></tr>
+    {% for u in users %}
+    <tr>
+      <td>{{ u.id }}</td>
+      <td>{{ u.email }}</td>
+      <td>{{ u.username }}</td>
+      <td>{{ '✓' if u.is_admin else '' }}</td>
+      <td>{{ '✓' if u.is_banned else '' }}</td>
+      <td>
+        {% if u.id != current_user.id %}
+          {% if u.is_banned %}<button onclick="act({{u.id}},'unban')">Unban</button>
+          {% else %}<button onclick="act({{u.id}},'ban')">Ban</button>{% endif %}
+          {% if u.is_admin %}<button onclick="act({{u.id}},'demote')">Demote</button>
+          {% else %}<button onclick="act({{u.id}},'promote')">Promote</button>{% endif %}
+          <button class="danger" onclick="if(confirm('Delete user?'))act({{u.id}},'delete')">Delete</button>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+<script>
+function act(id, action) {
+  fetch(`/admin/user/${id}/${action}`, {method:'POST'}).then(()=>location.reload());
+}
+</script>
+</body></html>

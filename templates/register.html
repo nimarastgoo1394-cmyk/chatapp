@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html><head><title>Register</title><link rel="stylesheet" href="/static/style.css"></head>
+<body class="auth-body">
+<div class="auth-card">
+  <h1>Create account</h1>
+  {% with msgs = get_flashed_messages(with_categories=true) %}
+    {% for cat, m in msgs %}<div class="flash {{cat}}">{{m}}</div>{% endfor %}
+  {% endwith %}
+  <form method="POST">
+    <input name="username" placeholder="Username" required>
+    <input name="email" type="email" placeholder="Email" required>
+    <input name="password" type="password" placeholder="Password" required minlength="6">
+    <button type="submit">Register</button>
+  </form>
+  <p>Have an account? <a href="/login">Log in</a></p>
+</div>
+</body></html>
