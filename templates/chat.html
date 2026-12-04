@@ -1,124 +1,274 @@
 <!DOCTYPE html>
-<html><head><title>ChatApp</title><link rel="stylesheet" href="/static/style.css">
-<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<html>
+<head>
+    <title>ChatApp</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <style>
+        /* Quick styles for the new features */
+        .status-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 5px; }
+        .status-online { background-color: #22c55e; box-shadow: 0 0 5px #22c55e; }
+        .status-offline { background-color: #9ca3af; }
+        .msg .checkmark { font-size: 12px; color: #e0e0e0; margin-left: 4px; }
+        .msg .checkmark.read { color: #38bdf8; }
+        .msg { cursor: pointer; position: relative; }
+        .typing-indicator { font-size: 13px; color: #666; padding: 5px 20px; font-style: italic; display: none; }
+        .edit-input { width: 100%; padding: 5px; border-radius: 5px; border: 1px solid #ccc; }
+    </style>
 </head>
 <body class="chat-body">
 <div class="layout">
-  <aside class="sidebar">
-    <div class="me">
-      <b>{{ user.username }}</b>
-      <span class="email">{{ user.email }}</span>
-      <a href="/logout" class="logout">Logout</a>
-      {% if user.is_admin %}<a href="/admin" class="admin-link">⚙️ Admin</a>{% endif %}
-    </div>
-
-    <div class="section">
-      <input id="addFriendEmail" type="email" placeholder="friend@email.com">
-      <button onclick="sendFriendRequest()">Add friend</button>
-    </div>
-
-    {% if pending %}
-    <div class="section">
-      <h4>Requests ({{ pending|length }})</h4>
-      {% for p in pending %}
-        <div class="request">
-          <span>{{ p.requester.email }}</span>
-          <button onclick="respond({{p.id}},'accept')">✓</button>
-          <button onclick="respond({{p.id}},'reject')">✗</button>
+    <aside class="sidebar">
+        <div class="me">
+            <b>{{ user.username }}</b>
+            <span class="email">{{ user.email }}</span>
+            <a href="/logout" class="logout">Logout</a>
+            {% if user.is_admin %}<a href="/admin" class="admin-link">⚙️ Admin</a>{% endif %}
         </div>
-      {% endfor %}
-    </div>
-    {% endif %}
 
-    <div class="section">
-      <h4>Friends</h4>
-      <div id="friendList">
-      {% for f in friends %}
-        <div class="friend" data-id="{{ f.id }}" data-name="{{ f.username }}" onclick="openChat({{ f.id }}, '{{ f.username }}')">
-          <div class="avatar">{{ f.username[0]|upper }}</div>
-          <div>{{ f.username }}<br><small>{{ f.email }}</small></div>
+        <div class="section">
+            <input id="addFriendEmail" type="email" placeholder="friend@email.com">
+            <button onclick="sendFriendRequest()">Add friend</button>
         </div>
-      {% else %}
-        <p class="empty">No friends yet. Add someone by email.</p>
-      {% endfor %}
-      </div>
-    </div>
-  </aside>
 
-  <main class="main">
-    <div id="emptyState" class="empty-state">Select a friend to start chatting</div>
-    <div id="chatView" style="display:none">
-      <header id="chatHeader"></header>
-      <div id="messages"></div>
-      <form id="sendForm" onsubmit="sendMsg(event)">
-        <input id="msgInput" autocomplete="off" placeholder="Type a message…" required>
-        <button>Send</button>
-      </form>
-    </div>
-  </main>
+        {% if pending %}
+        <div class="section">
+            <h4>Requests ({{ pending|length }})</h4>
+            {% for p in pending %}
+                <div class="request">
+                    <span>{{ p.requester.email }}</span>
+                    <button onclick="respond({{p.id}},'accept')">✓</button>
+                    <button onclick="respond({{p.id}},'reject')">✗</button>
+                </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        <div class="section">
+            <h4>Friends</h4>
+            <div id="friendList">
+            {% for f in friends %}
+                <div class="friend" data-id="{{ f.id }}" data-name="{{ f.username }}" onclick="openChat({{ f.id }}, '{{ f.username }}')">
+                    <div class="avatar">{{ f.username[0]|upper }}</div>
+                    <div style="flex: 1;">
+                        {{ f.username }}<br>
+                        <small>
+                            <!-- (10) Online Status Dot -->
+                            <span class="status-dot {% if f.id in online_friends %}status-online{% else %}status-offline{% endif %}" id="dot-{{ f.id }}"></span>
+                            {{ f.email }}
+                        </small>
+                    </div>
+                </div>
+            {% else %}
+                <p class="empty">No friends yet. Add someone by email.</p>
+            {% endfor %}
+            </div>
+        </div>
+    </aside>
+
+    <main class="main">
+        <div id="emptyState" class="empty-state">Select a friend to start chatting</div>
+        <div id="chatView" style="display:none">
+            <header id="chatHeader">
+                <span id="chatName"></span>
+                <div class="status-dot status-offline" id="headerDot" style="margin-left:10px;"></div>
+            </header>
+            
+            <div id="messages"></div>
+            <div id="typingBox" class="typing-indicator"><span id="typingName"></span> is typing...</div>
+            
+            <form id="sendForm" onsubmit="sendMsg(event)">
+                <input id="msgInput" autocomplete="off" placeholder="Type a message…" required oninput="handleTyping()">
+                <button>Send</button>
+            </form>
+        </div>
+    </main>
 </div>
 
 <script>
 const socket = io();
 let currentFriend = null;
 let myId = {{ user.id }};
+let typingTimer;
+let isTyping = false;
 
-socket.on('new_message', msg => {
-  if (currentFriend && (msg.sender_id === currentFriend || msg.receiver_id === currentFriend)) {
-    appendMessage(msg);
-  }
+// (3) Typing Indicators
+socket.on('user_typing', data => {
+    if (currentFriend && data.sender_id === currentFriend) {
+        document.getElementById('typingBox').style.display = 'block';
+        document.getElementById('typingName').textContent = "Friend"; 
+    }
 });
 
+socket.on('user_stop_typing', data => {
+    if (currentFriend && data.sender_id === currentFriend) {
+        document.getElementById('typingBox').style.display = 'none';
+    }
+});
+
+// (10) Online Status
+socket.on('user_status', data => {
+    let dot = document.getElementById('dot-' + data.user_id);
+    if (dot) {
+        if (data.status === 'online') dot.className = 'status-dot status-online';
+        else dot.className = 'status-dot status-offline';
+    }
+    if (currentFriend === data.user_id) {
+        let hDot = document.getElementById('headerDot');
+        if (data.status === 'online') hDot.className = 'status-dot status-online';
+        else hDot.className = 'status-dot status-offline';
+    }
+});
+
+// (4) Read Receipts
+socket.on('messages_read', data => {
+    if (currentFriend === data.reader_id) {
+        document.querySelectorAll('.msg.mine .checkmark').forEach(el => {
+            el.classList.add('read');
+            el.textContent = '✓✓'; // Double blue check
+        });
+    }
+});
+
+socket.on('new_message', msg => {
+    if (currentFriend && (msg.sender_id === currentFriend || msg.receiver_id === currentFriend)) {
+        appendMessage(msg);
+        // If it's our own message, it goes to the friend. If it's theirs, we just read it.
+        if (msg.sender_id === currentFriend) {
+            socket.emit('mark_read', { friend_id: currentFriend }); // Trigger read receipt
+        }
+    }
+});
+
+// (8) Delete Message
+socket.on('message_deleted', data => {
+    let el = document.getElementById('msg-' + data.id);
+    if (el) el.remove();
+});
+
+// (15) Edit Message
+socket.on('message_edited', data => {
+    let el = document.getElementById('msg-' + data.id);
+    if (el) {
+        el.querySelector('.content').textContent = data.content;
+        let badge = document.createElement('small');
+        badge.textContent = ' (edited)';
+        badge.style.color = '#999';
+        el.querySelector('.content').appendChild(badge);
+    }
+});
+
+
 function openChat(id, name) {
-  currentFriend = id;
-  document.getElementById('emptyState').style.display = 'none';
-  document.getElementById('chatView').style.display = 'flex';
-  document.getElementById('chatHeader').textContent = name;
-  document.getElementById('messages').innerHTML = '';
-  fetch(`/api/messages/${id}`).then(r => r.json()).then(list => {
-    list.forEach(appendMessage);
-    scrollBottom();
-  });
+    currentFriend = id;
+    document.getElementById('emptyState').style.display = 'none';
+    document.getElementById('chatView').style.display = 'flex';
+    document.getElementById('chatName').textContent = name;
+    document.getElementById('messages').innerHTML = '';
+    document.getElementById('typingBox').style.display = 'none';
+    
+    // Copy the online status dot to the header
+    let sidebarDot = document.getElementById('dot-' + id);
+    let headerDot = document.getElementById('headerDot');
+    headerDot.className = sidebarDot.className;
+
+    fetch(`/api/messages/${id}`).then(r => r.json()).then(list => {
+        list.forEach(appendMessage);
+        scrollBottom();
+    });
 }
 
 function appendMessage(m) {
-  const div = document.createElement('div');
-  div.className = 'msg ' + (m.sender_id === myId ? 'mine' : 'theirs');
-  div.innerHTML = `<span>${escapeHtml(m.content)}</span><small>${m.timestamp}</small>`;
-  document.getElementById('messages').appendChild(div);
-  scrollBottom();
+    const div = document.createElement('div');
+    div.className = 'msg ' + (m.sender_id === myId ? 'mine' : 'theirs');
+    div.id = 'msg-' + m.id;
+
+    let checkmark = '';
+    if (m.sender_id === myId) {
+        checkmark = `<span class="checkmark ${m.is_read ? 'read' : ''}">${m.is_read ? '✓✓' : '✓'}</span>`;
+    }
+
+    div.innerHTML = `
+        <span class="content">${escapeHtml(m.content)}</span>
+        <small>${m.timestamp}</small>
+        ${checkmark}
+    `;
+
+    // (8 & 15) Double-click to edit or delete your own messages
+    if (m.sender_id === myId) {
+        div.ondblclick = () => promptEditOrDelete(m.id, m.content);
+    }
+
+    document.getElementById('messages').appendChild(div);
+    scrollBottom();
+}
+
+function promptEditOrDelete(id, oldContent) {
+    let action = prompt("Type 'E' to Edit, or 'D' to Delete this message:", "E");
+    if (!action) return;
+    
+    if (action.toUpperCase() === 'D') {
+        if(confirm("Delete this message for everyone?")) {
+            socket.emit('update_message', { id: id, action: 'delete' });
+        }
+    } else if (action.toUpperCase() === 'E') {
+        let newContent = prompt("Edit your message:", oldContent);
+        if (newContent && newContent !== oldContent) {
+            socket.emit('update_message', { id: id, action: 'edit', content: newContent });
+        }
+    }
+}
+
+function handleTyping() {
+    if (!currentFriend) return;
+    if (!isTyping) {
+        isTyping = true;
+        socket.emit('typing', { receiver_id: currentFriend });
+    }
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(() => {
+        isTyping = false;
+        socket.emit('stop_typing', { receiver_id: currentFriend });
+    }, 1500);
 }
 
 function scrollBottom() {
-  const el = document.getElementById('messages');
-  el.scrollTop = el.scrollHeight;
+    const el = document.getElementById('messages');
+    el.scrollTop = el.scrollHeight;
 }
 
 function escapeHtml(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
 
 function sendMsg(e) {
-  e.preventDefault();
-  const input = document.getElementById('msgInput');
-  if (!currentFriend || !input.value.trim()) return;
-  socket.emit('send_message', { receiver_id: currentFriend, content: input.value });
-  input.value = '';
+    e.preventDefault();
+    const input = document.getElementById('msgInput');
+    if (!currentFriend || !input.value.trim()) return;
+    
+    socket.emit('send_message', { receiver_id: currentFriend, content: input.value });
+    input.value = '';
+    
+    // Stop typing indicator immediately upon sending
+    isTyping = false;
+    clearTimeout(typingTimer);
+    socket.emit('stop_typing', { receiver_id: currentFriend });
 }
 
 function sendFriendRequest() {
-  const email = document.getElementById('addFriendEmail').value;
-  fetch('/api/friend/request', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({email})
-  }).then(r=>r.json()).then(d=>{
-    if (d.error) alert(d.error); else location.reload();
-  });
+    const email = document.getElementById('addFriendEmail').value;
+    fetch('/api/friend/request', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({email})
+    }).then(r=>r.json()).then(d=>{
+        if (d.error) alert(d.error); else location.reload();
+    });
 }
 
 function respond(id, action) {
-  fetch('/api/friend/respond', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({id, action})
-  }).then(()=>location.reload());
+    fetch('/api/friend/respond', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({id, action})
+    }).then(()=>location.reload());
 }
 </script>
-</body></html>
+</body>
+</html>
