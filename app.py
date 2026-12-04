@@ -161,7 +161,7 @@ def friend_request():
 @login_required
 def friend_respond():
     req_id = request.json.get('id')
-    action = request.json.get('action')
+    action = request.json.get('action')  # accept / reject
     fr = Friendship.query.get(req_id)
     if not fr or fr.addressee_id != current_user.id:
         return jsonify({'error': 'Invalid request'}), 400
@@ -316,6 +316,16 @@ def handle_update_message(data):
             payload = {'id': msg_id, 'content': new_content}
             emit('message_edited', payload, room=f'user_{msg.receiver_id}')
             emit('message_edited', payload, room=f'user_{current_user.id}')
+
+# (4) Read Receipts Trigger
+@socketio.on('mark_read')
+def handle_mark_read(data):
+    if current_user.is_authenticated:
+        friend_id = data.get('friend_id')
+        if friend_id:
+            Message.query.filter_by(sender_id=friend_id, receiver_id=current_user.id, is_read=False).update({'is_read': True})
+            db.session.commit()
+            socketio.emit('messages_read', {'reader_id': current_user.id}, room=f'user_{friend_id}')
 
 # ---------- Init ----------
 with app.app_context():
